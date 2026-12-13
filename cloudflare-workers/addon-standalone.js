@@ -601,6 +601,20 @@ async function handleStream(path, workerOrigin = '') {
       console.log(`[Stream] ${provider} failed: ${err.message}`);
     }
   }
+
+  // Fallback: if catalog entry omitted hni, still try direct Hentaini lookup when requested
+  const hasHniStream = allStreams.some((s) => s.name && s.name.toLowerCase().includes('hentaini'));
+  if (!hasHniStream && primaryProvider === 'hni') {
+    try {
+      const hniResponse = await getHentainiStreams(id);
+      const hniData = await hniResponse.json();
+      if (Array.isArray(hniData.streams) && hniData.streams.length > 0) {
+        allStreams.push(...hniData.streams);
+      }
+    } catch (err) {
+      console.log(`[Stream] hni fallback failed: ${err.message}`);
+    }
+  }
   
   console.log(`[Stream] Total streams from all providers: ${allStreams.length}`);
   
