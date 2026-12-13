@@ -814,102 +814,138 @@ const HTV_PLUS_PATTERNS = [
 ];
 const HTV_REMOVABLE_PREFIXES = ['ova-', 'ona-', 'special-'];
 
+function decodeB64UrlSafe(str) {
+  const clean = decodeURIComponent(str).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = clean.length % 4 === 0 ? '' : '='.repeat(4 - (clean.length % 4));
+  return atob(clean + pad);
+}
+
 async function getHentaiTVStreams(episodeId) {
   try {
     let slug = episodeId.replace('htv-', '');
     const ua = getRandomUserAgent();
     console.log(`[HentaiTV] Fetching streams for: ${slug}`);
-    
-    const episodeUrl = `https://hentai.tv/hentai/${slug}/?inter=1`;
-    const streams = [];
-    
-    const response = await fetch(episodeUrl, {
-      headers: {
-        'User-Agent': ua,
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Cookie': 'inter=1',
-        'Referer': 'https://hentai.tv/'
-      },
-      redirect: 'follow'
-    });
-    
-    if (response.ok) {
-      const html = await response.text();
-      
-      const nhplayerMatch = html.match(/nhplayer\.com\/v\/([a-zA-Z0-9_-]+)/);
-      if (nhplayerMatch) {
-        const nhplayerId = nhplayerMatch[1];
-        console.log(`[HentaiTV] Found nhplayer ID: ${nhplayerId}`);
-        
-        try {
-          const nhResponse = await fetch(`https://nhplayer.com/v/${nhplayerId}`, {
-            headers: {
-              'User-Agent': ua,
-              'Referer': 'https://hentai.tv/'
-            }
-          });
-          
-          if (nhResponse.ok) {
-            const nhHtml = await nhResponse.text();
 
-            // 1. Decode any u=<base64> parameter if present
-            const uMatches = [...nhHtml.matchAll(/[?&]u=([A-Za-z0-9%+/=_-]+)/g)];
-            for (const m of uMatches) {
-              try {
-                const b64 = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
-                const videoUrl = atob(b64);
-                if (videoUrl.startsWith('http') && (videoUrl.includes('.mp4') || videoUrl.includes('.m3u8'))) {
-                  streams.push({ url: videoUrl, title: 'HentaiTV HD' });
-                  break;
-                }
-              } catch {}
-            }
+    const urlsToTry = [
+      `https://hentai.tv/hentai/${slug}`,
+      `https://hentai.tv/hentai/${slug}/?inter=1`
+    ];
 
-            // 2. Follow data-id (player.php) and extract the actual video file URL
-            if (streams.length === 0) {
-              const dataIdMatch = nhHtml.match(/data-id=["']([^"']+)["']/);
-              if (dataIdMatch) {
-                let playerUrl = dataIdMatch[1].replace(/&amp;/g, '&');
-                if (playerUrl.startsWith('//')) playerUrl = 'https:' + playerUrl;
-                else if (playerUrl.startsWith('/')) playerUrl = 'https://nhplayer.com' + playerUrl;
-                else if (!playerUrl.startsWith('http')) playerUrl = 'https://nhplayer.com/' + playerUrl;
+    let html = null;
+    for (const candidateUrl of urlsToTry) {
+      const response = await fetch(candidateUrl, {
+        headers: {
+          'User-Agent': ua,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Cookie': 'inter=1',
+          'Referer': 'https://hentai.tv/'
+        },
+        redirect: 'follow'
+      });
 
-                const playerResp = await fetch(playerUrl, {
-                  headers: { 'User-Agent': ua, 'Referer': `https://nhplayer.com/v/${nhplayerId}` }
-                });
-                if (playerResp.ok) {
-                  const playerHtml = await playerResp.text();
-                  const fileMatch = playerHtml.match(/file\s*:\s*["']([^"']+)["']/) ||
-                                    playerHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
-                  if (fileMatch) {
-                    const videoUrl = (fileMatch[1] || fileMatch[0]).replace(/\\\//g, '/');
-                    streams.push({ url: videoUrl, title: 'HentaiTV HD' });
-                  }
-                }
-              }
-            }
-
-            // 3. Fallback: direct .mp4/.m3u8 in nhplayer HTML
-            if (streams.length === 0) {
-              const directMatch = nhHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
-              if (directMatch) {
-                streams.push({ url: directMatch[0].replace(/\\\//g, '/'), title: 'HentaiTV HD' });
-              }
-            }
-          } else {
-            console.log(`[HentaiTV] nhplayer HTTP ${nhResponse.status}`);
-          }
-        } catch (e) {
-          console.log(`[HentaiTV] nhplayer fetch failed: ${e.message}`);
-        }
+      if (response.ok) {
+        html = await response.text();
+        break;
       }
-      
-      if (streams.length === 0) {
-        const sources = extractVideoSources(html);
-        streams.push(...sources.map(s => ({ url: s.file, title: 'HentaiTV MP4' })));
+      if (response.status !== 404) {
+        throw new Error(`Page fetch failed: ${response.status}`);
       }
     }
-    
+
+    if (!html) {
+      return jsonResponse({ streams: [] });
+    }
+
+    const streams = [];
+
+    // Scope to the main episode player first so we don't pick related/recommended videos
+    const mainIframeMatch =
+      html.match(/<iframe[^>]+src=["'](https?:\/\/nhplayer\.com\/v\/[^"']+)["']/i) ||
+      html.match(/"embedUrl"\s*:\s*"(https?:\\\/\\\/nhplayer\.com\\\/v\\\/[^"]+)"/i) ||
+      html.match(/https?:\/\/nhplayer\.com\/v\/[a-zA-Z0-9_-]+\/?/);
+
+    if (mainIframeMatch) {
+      const playerPageUrl = (mainIframeMatch[1] || mainIframeMatch[0]).replace(/\\\//g, '/');
+      console.log(`[HentaiTV] Fetching player page: ${playerPageUrl}`);
+
+      try {
+        const nhResponse = await fetch(playerPageUrl, {
+          headers: {
+            'User-Agent': ua,
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Referer': 'https://hentai.tv/'
+          },
+          redirect: 'follow'
+        });
+
+        if (nhResponse.ok) {
+          const nhHtml = await nhResponse.text();
+          const dataIdMatch = nhHtml.match(/data-id=["']([^"']+)["']/i);
+
+          if (dataIdMatch) {
+            const dataId = dataIdMatch[1].replace(/&amp;/g, '&');
+            const vidMatch = dataId.match(/[?&]vid=([^&]+)/i);
+
+            if (vidMatch) {
+              try {
+                const decodedVid = decodeB64UrlSafe(vidMatch[1]);
+                const candidateUrl = decodedVid.split('|')[0].trim();
+                if (/^https?:\/\/.+/i.test(candidateUrl)) {
+                  streams.push({
+                    url: candidateUrl,
+                    title: 'HentaiTV HD'
+                  });
+                }
+              } catch (e) {
+                console.log(`[HentaiTV] Failed decoding vid: ${e.message}`);
+              }
+            }
+
+            // Fallback: follow player.php if vid wasn't present
+            if (streams.length === 0) {
+              const playerUrl = new URL(dataId, 'https://nhplayer.com').toString();
+              const playerResp = await fetch(playerUrl, {
+                headers: { 'User-Agent': ua, 'Referer': playerPageUrl }
+              });
+              if (playerResp.ok) {
+                const playerHtml = await playerResp.text();
+                const fileMatch = playerHtml.match(/file\s*:\s*["']([^"']+)["']/) ||
+                                  playerHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
+                if (fileMatch) {
+                  streams.push({
+                    url: (fileMatch[1] || fileMatch[0]).replace(/\\\//g, '/'),
+                    title: 'HentaiTV HD'
+                  });
+                }
+              }
+            }
+          }
+
+          // Fallback: direct .mp4/.m3u8 in nhplayer HTML
+          if (streams.length === 0) {
+            const directMatch = nhHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
+            if (directMatch) {
+              streams.push({
+                url: directMatch[0].replace(/\\\//g, '/'),
+                title: 'HentaiTV HD'
+              });
+            }
+          }
+        } else {
+          console.log(`[HentaiTV] nhplayer HTTP ${nhResponse.status}`);
+        }
+      } catch (e) {
+        console.log(`[HentaiTV] nhplayer fetch failed: ${e.message}`);
+      }
+    }
+
+    if (streams.length === 0) {
+      const sources = extractVideoSources(html);
+      streams.push(...sources.map(s => ({ url: s.file || s.url, title: s.quality || 'HentaiTV MP4' })));
+    }
+
     // Fallback: try direct CDN URL with proper User-Agent
     if (streams.length === 0) {
       const videoSlugVariations = generateHtvVideoSlugVariations(slug);
@@ -923,7 +959,7 @@ async function getHentaiTVStreams(episodeId) {
               'Referer': 'https://nhplayer.com/'
             }
           });
-          
+
           if (headResponse.ok) {
             streams.push({ url: videoUrl, title: 'HentaiTV MP4' });
             console.log(`[HentaiTV] Direct URL works!`);
@@ -932,23 +968,25 @@ async function getHentaiTVStreams(episodeId) {
         } catch {}
       }
     }
-    
-    const formattedStreams = streams.map(s => ({
-      name: 'HentaiTV',
-      title: s.title || 'HD',
-      url: s.url,
-      behaviorHints: {
-        notWebReady: s.url?.includes('.m3u8') || false,
-        proxyHeaders: {
-          request: { 'Referer': 'https://nhplayer.com/' }
+
+    const formattedStreams = streams
+      .filter(s => s.url)
+      .map(s => ({
+        name: 'HentaiTV',
+        title: s.title || 'HD',
+        url: s.url,
+        behaviorHints: {
+          notWebReady: s.url?.includes('.m3u8') || false,
+          proxyHeaders: {
+            request: { 'Referer': 'https://nhplayer.com/' }
+          }
         }
-      }
-    }));
-    
+      }));
+
     console.log(`[HentaiTV] Found ${formattedStreams.length} streams`);
-    
+
     return jsonResponse({ streams: formattedStreams });
-    
+
   } catch (error) {
     console.error(`[HentaiTV] Error: ${error.message}`);
     return jsonResponse({ streams: [], error: error.message });
@@ -1200,8 +1238,6 @@ async function handleVideoProxy(request, jwplayerUrl, episodeSlug) {
         ];
 
         let epHtml = null;
-        let episodeUrl = urlsToTry[0];
-
         for (const candidateUrl of urlsToTry) {
           const epResponse = await fetch(candidateUrl, {
             headers: {
@@ -1214,7 +1250,6 @@ async function handleVideoProxy(request, jwplayerUrl, episodeSlug) {
 
           if (epResponse.ok) {
             epHtml = await epResponse.text();
-            episodeUrl = candidateUrl;
             break;
           }
         }
