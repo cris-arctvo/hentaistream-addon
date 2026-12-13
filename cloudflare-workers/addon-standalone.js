@@ -404,7 +404,6 @@ function filterByCatalog(series, catalogId, extra) {
     case 'hentai-top-rated':
       if (genre) {
         const genreLower = genre.toLowerCase().replace(/\s*\(\d+\)$/, '');
-        // Use normalized genre matching (e.g., "3D" matches "3D Hentai", "3D Works", etc.)
         filtered = filtered.filter(s => seriesMatchesGenre(s, genreLower));
       }
       filtered.sort((a, b) => (b.rating || 0) - (a.rating || 0));
@@ -414,7 +413,6 @@ function filterByCatalog(series, catalogId, extra) {
       if (genre) {
         const periodKey = genre.toLowerCase().replace(/\s*\(\d+\)$/, '');
         
-        // "None" means return all with valid dates (no time filter)
         if (periodKey !== 'none') {
           const now = Date.now();
           const periods = {
@@ -426,7 +424,6 @@ function filterByCatalog(series, catalogId, extra) {
           const periodMs = periods[periodKey] || periods['this month'];
           
           filtered = filtered.filter(s => {
-            // Use lastUpdated (when episode was added), fall back to releaseInfo year
             const dateStr = s.lastUpdated || s.releaseDate;
             if (!dateStr) return false;
             const itemDate = new Date(dateStr).getTime();
@@ -456,7 +453,6 @@ function filterByCatalog(series, catalogId, extra) {
       if (genre) {
         const year = genre.replace(/\s*\(\d+\)$/, '');
         filtered = filtered.filter(s => {
-          // Use year field directly, or extract from releaseInfo/lastUpdated
           const itemYear = s.year || s.releaseInfo || 
             (s.lastUpdated ? new Date(s.lastUpdated).getFullYear().toString() : '');
           return itemYear.toString() === year;
@@ -472,7 +468,6 @@ function filterByCatalog(series, catalogId, extra) {
     case 'hentai-all':
       if (genre) {
         const genreLower = genre.toLowerCase().replace(/\s*\(\d+\)$/, '');
-        // Use normalized genre matching (e.g., "3D" matches "3D Hentai", "3D Works", etc.)
         filtered = filtered.filter(s => seriesMatchesGenre(s, genreLower));
       }
       filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -739,7 +734,7 @@ async function getHentaiMamaStreams(episodeId) {
 }
 
 // ============================================================================
-// HENTAISEA SCRAPER
+// HENTAISEA SCRAPER (PATCHED)
 // ============================================================================
 
 async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
@@ -766,9 +761,9 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
     const html = await pageResponse.text();
     const streams = [];
     
-    // Try dooplay_player AJAX
     const postIdMatch = html.match(/data-post=['"](\d+)['"]/);
     const numeMatch = html.match(/data-nume=['"](\d+)['"]/);
+    const typeMatch = html.match(/data-type=['"]([^'"]+)['"]/);
     
     if (postIdMatch && numeMatch) {
       console.log(`[HentaiSea] Trying AJAX: post=${postIdMatch[1]}, nume=${numeMatch[1]}`);
@@ -778,7 +773,7 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
           action: 'doo_player_ajax',
           post: postIdMatch[1],
           nume: numeMatch[1],
-          type: 'tv'
+          type: typeMatch ? typeMatch[1] : 'tv'
         });
         
         const ajaxResponse = await fetch('https://hentaisea.com/wp-admin/admin-ajax.php', {
@@ -794,23 +789,23 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
         
         if (ajaxResponse.ok) {
           const responseText = await ajaxResponse.text();
+          let embedUrl = null;
           
-          // Try to get jwplayer URL - we'll use this for the proxy
-          const iframeSrcMatch = responseText.match(/src=['"]([^'"]+jwplayer[^'"]+)['"]/);
-          if (iframeSrcMatch) {
-            let jwplayerUrl = iframeSrcMatch[1];
-            if (jwplayerUrl.startsWith('//')) {
-              jwplayerUrl = 'https:' + jwplayerUrl;
-            }
-            
-            console.log(`[HentaiSea] Found jwplayer URL - using proxy`);
-            
-            // IMPORTANT: Return a proxy URL instead of direct video URL
-            // This ensures users can play the video (HentaiSea videos are IP-restricted)
-            const proxyUrl = `${workerOrigin}/video-proxy?jwplayer=${encodeURIComponent(jwplayerUrl)}`;
-            
+          try {
+            const parsed = JSON.parse(responseText);
+            if (parsed.embed_url) embedUrl = parsed.embed_url;
+          } catch {}
+          
+          if (!embedUrl) {
+            const iframeSrcMatch = responseText.match(/src=["']([^"']+)["']/);
+            if (iframeSrcMatch) embedUrl = iframeSrcMatch[1].replace(/\\\//g, '/');
+          }
+          
+          if (embedUrl) {
+            if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl;
+            console.log(`[HentaiSea] Found embed URL - using proxy`);
             streams.push({
-              url: proxyUrl,
+              url: `${workerOrigin}/video-proxy?jwplayer=${encodeURIComponent(embedUrl)}`,
               title: 'HentaiSea MP4',
               isProxied: true
             });
@@ -821,15 +816,17 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
       }
     }
     
-    // Fallback: Use episode-based proxy URL if no jwplayer found
     if (streams.length === 0) {
-      console.log(`[HentaiSea] No jwplayer found, using episode-based proxy`);
-      const proxyUrl = `${workerOrigin}/video-proxy?episode=${encodeURIComponent(episodeSlug)}`;
-      streams.push({
-        url: proxyUrl,
-        title: 'HentaiSea MP4',
-        isProxied: true
-      });
+      const directIframe = html.match(/<iframe[^>]+src=["']([^"']+(?:jwplayer|player|embed)[^"']+)["']/i);
+      if (directIframe) {
+        let embedUrl = directIframe[1];
+        if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl;
+        streams.push({
+          url: `${workerOrigin}/video-proxy?jwplayer=${encodeURIComponent(embedUrl)}`,
+          title: 'HentaiSea MP4',
+          isProxied: true
+        });
+      }
     }
     
     const formattedStreams = streams.map(s => ({
@@ -839,7 +836,7 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
       behaviorHints: { notWebReady: false }
     }));
     
-    console.log(`[HentaiSea] Found ${formattedStreams.length} streams (proxied)`);
+    console.log(`[HentaiSea] Found ${formattedStreams.length} streams`);
     
     return jsonResponse({ streams: formattedStreams });
     
@@ -850,7 +847,7 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
 }
 
 // ============================================================================
-// HENTAITV SCRAPER
+// HENTAITV SCRAPER (PATCHED)
 // ============================================================================
 
 const HTV_PLUS_PATTERNS = [
@@ -861,56 +858,25 @@ const HTV_REMOVABLE_PREFIXES = ['ova-', 'ona-', 'special-'];
 async function getHentaiTVStreams(episodeId) {
   try {
     let slug = episodeId.replace('htv-', '');
+    const ua = getRandomUserAgent();
     console.log(`[HentaiTV] Fetching streams for: ${slug}`);
     
-    const episodeUrl = `https://hentai.tv/hentai/${slug}/`;
+    const episodeUrl = `https://hentai.tv/hentai/${slug}/?inter=1`;
     const streams = [];
     
     const response = await fetch(episodeUrl, {
       headers: {
-        'User-Agent': getRandomUserAgent(),
+        'User-Agent': ua,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Cookie': 'inter=1'
+        'Cookie': 'inter=1',
+        'Referer': 'https://hentai.tv/'
       },
       redirect: 'follow'
     });
     
-    if (!response.ok) {
-      if (response.status === 404) {
-        return jsonResponse({ streams: [] });
-      }
-      throw new Error(`Page fetch failed: ${response.status}`);
-    }
-    
-    const html = await response.text();
-    const isInterstitial = html.toLowerCase().includes('lnter') || html.toLowerCase().includes('interstitial');
-    
-    if (isInterstitial) {
-      console.log(`[HentaiTV] Hit interstitial page for ${slug}`);
+    if (response.ok) {
+      const html = await response.text();
       
-      // Try direct video URL
-      const videoSlugVariations = generateHtvVideoSlugVariations(slug);
-      
-      for (const videoSlug of videoSlugVariations) {
-        const videoUrl = `https://r2.1hanime.com/${videoSlug}.mp4`;
-        
-        try {
-          const headResponse = await fetch(videoUrl, {
-            method: 'HEAD',
-            headers: { 'Referer': 'https://nhplayer.com/' }
-          });
-          
-          if (headResponse.ok) {
-            streams.push({ url: videoUrl, title: 'HentaiTV MP4' });
-            console.log(`[HentaiTV] Direct URL works!`);
-            break;
-          }
-        } catch (e) {}
-      }
-    } else {
-      console.log(`[HentaiTV] Got actual episode page`);
-      
-      // Check for nhplayer
       const nhplayerMatch = html.match(/nhplayer\.com\/v\/([a-zA-Z0-9]+)/);
       if (nhplayerMatch) {
         const nhplayerId = nhplayerMatch[1];
@@ -919,7 +885,7 @@ async function getHentaiTVStreams(episodeId) {
         try {
           const nhResponse = await fetch(`https://nhplayer.com/v/${nhplayerId}/`, {
             headers: {
-              'User-Agent': getRandomUserAgent(),
+              'User-Agent': ua,
               'Referer': 'https://hentai.tv/'
             }
           });
@@ -933,10 +899,14 @@ async function getHentaiTVStreams(episodeId) {
                 try {
                   const videoUrl = atob(urlMatch[1]);
                   if (videoUrl.includes('.mp4') || videoUrl.includes('.m3u8')) {
-                    streams.push({ url: videoUrl, title: 'HentaiTV MP4' });
+                    streams.push({ url: videoUrl, title: 'HentaiTV HD' });
                   }
-                } catch (e) {}
+                } catch {}
               }
+            }
+            if (streams.length === 0) {
+              const sources = extractVideoSources(nhHtml);
+              streams.push(...sources.map(s => ({ url: s.file, title: 'HentaiTV HD' })));
             }
           }
         } catch (e) {
@@ -944,30 +914,32 @@ async function getHentaiTVStreams(episodeId) {
         }
       }
       
-      // Look for direct video URLs
       if (streams.length === 0) {
         const sources = extractVideoSources(html);
         streams.push(...sources.map(s => ({ url: s.file, title: 'HentaiTV MP4' })));
       }
     }
     
-    // Fallback: try direct URL
+    // Fallback: try direct CDN URL with proper User-Agent
     if (streams.length === 0) {
       const videoSlugVariations = generateHtvVideoSlugVariations(slug);
       for (const videoSlug of videoSlugVariations) {
         const videoUrl = `https://r2.1hanime.com/${videoSlug}.mp4`;
-        
         try {
           const headResponse = await fetch(videoUrl, {
             method: 'HEAD',
-            headers: { 'Referer': 'https://nhplayer.com/' }
+            headers: {
+              'User-Agent': ua,
+              'Referer': 'https://nhplayer.com/'
+            }
           });
           
           if (headResponse.ok) {
             streams.push({ url: videoUrl, title: 'HentaiTV MP4' });
+            console.log(`[HentaiTV] Direct URL works!`);
             break;
           }
-        } catch (e) {}
+        } catch {}
       }
     }
     
@@ -976,454 +948,3 @@ async function getHentaiTVStreams(episodeId) {
       title: s.title || 'HD',
       url: s.url,
       behaviorHints: {
-        notWebReady: s.url?.includes('.m3u8') || false,
-        proxyHeaders: {
-          request: { 'Referer': 'https://nhplayer.com/' }
-        }
-      }
-    }));
-    
-    console.log(`[HentaiTV] Found ${formattedStreams.length} streams`);
-    
-    return jsonResponse({ streams: formattedStreams });
-    
-  } catch (error) {
-    console.error(`[HentaiTV] Error: ${error.message}`);
-    return jsonResponse({ streams: [], error: error.message });
-  }
-}
-
-function generateHtvVideoSlugVariations(episodeSlug) {
-  const baseSlug = episodeSlug.replace(/-episode-(\d+)$/, '-$1');
-  const variations = [baseSlug];
-  
-  for (const prefix of HTV_REMOVABLE_PREFIXES) {
-    if (baseSlug.toLowerCase().startsWith(prefix)) {
-      const withoutPrefix = baseSlug.substring(prefix.length);
-      variations.unshift(withoutPrefix);
-    }
-  }
-  
-  for (const pattern of HTV_PLUS_PATTERNS) {
-    if (pattern.from.test(baseSlug)) {
-      const plusSlug = baseSlug.replace(pattern.from, pattern.to);
-      variations.unshift(plusSlug);
-    }
-  }
-  
-  const altSlug = episodeSlug.replace(/-episode-/, '-');
-  if (!variations.includes(altSlug)) {
-    variations.push(altSlug);
-  }
-  
-  return variations;
-}
-
-// ============================================================================
-// UTILITY FUNCTIONS
-// ============================================================================
-
-function extractVideoSources(html) {
-  const sources = [];
-  
-  // Pattern 1: sources array
-  const sourcesMatch = html.match(/sources:\s*(\[[\s\S]*?\])/);
-  if (sourcesMatch) {
-    try {
-      const sourcesStr = sourcesMatch[1]
-        .replace(/'/g, '"')
-        .replace(/(\w+):/g, '"$1":')
-        .replace(/,\s*}/g, '}')
-        .replace(/,\s*\]/g, ']');
-      const parsed = JSON.parse(sourcesStr);
-      if (Array.isArray(parsed)) {
-        sources.push(...parsed.filter(s => s.file));
-      }
-    } catch (e) {
-      const fileMatches = html.match(/"file"\s*:\s*"([^"]+)"/g);
-      if (fileMatches) {
-        for (const m of fileMatches) {
-          const urlMatch = m.match(/"file"\s*:\s*"([^"]+)"/);
-          if (urlMatch) {
-            sources.push({ file: urlMatch[1], quality: 'HD' });
-          }
-        }
-      }
-    }
-  }
-  
-  // Pattern 2: file: "url"
-  if (sources.length === 0) {
-    const fileMatches = html.match(/file:\s*["']([^"']+\.mp4[^"']*)/gi);
-    if (fileMatches) {
-      for (const m of fileMatches) {
-        const urlMatch = m.match(/file:\s*["']([^"']+)/i);
-        if (urlMatch && !sources.some(s => s.file === urlMatch[1])) {
-          sources.push({ file: urlMatch[1], quality: 'HD' });
-        }
-      }
-    }
-  }
-  
-  // Pattern 3: Direct URLs
-  if (sources.length === 0) {
-    const urlMatches = html.match(/https?:\/\/[^"'\s]+\.mp4[^"'\s]*/gi);
-    if (urlMatches) {
-      for (const url of urlMatches) {
-        if (!url.includes('thumbnail') && !url.includes('poster') && !sources.some(s => s.file === url)) {
-          sources.push({ file: url, quality: 'HD' });
-        }
-      }
-    }
-  }
-  
-  return sources;
-}
-
-function parseExtra(extraStr) {
-  const extra = {};
-  if (!extraStr) return extra;
-  
-  // Stremio can send extras in multiple formats:
-  // 1. genre=3D&skip=100 (URL query string format)
-  // 2. genre=3D/skip=100 (path segment format - more common)
-  // We need to handle both
-  
-  // First split by / to handle path segments
-  // Then for each segment, split by & to handle query params
-  const parts = extraStr.split('/').flatMap(segment => segment.split('&'));
-  
-  parts.forEach(part => {
-    const [key, ...valueParts] = part.split('=');
-    const value = valueParts.join('=');
-    if (key && value !== undefined) {
-      extra[key] = decodeURIComponent(value);
-    }
-  });
-  
-  return extra;
-}
-
-function formatMeta(series) {
-  // Calculate rating from ratingBreakdown if available
-  let rating = series.rating;
-  if (!rating && series.ratingBreakdown) {
-    const breakdown = series.ratingBreakdown;
-    // Priority: HentaiMama > HentaiTV > HentaiSea
-    rating = breakdown.hmm || breakdown.htv || breakdown.hse || null;
-  }
-  
-  return {
-    id: series.id,
-    type: 'series',
-    name: series.name,
-    poster: series.poster,
-    posterShape: 'poster',
-    genres: series.genres || [],
-    description: series.description,
-    runtime: rating ? `★ ${Number(rating).toFixed(1)}` : '★ N/A'
-  };
-}
-
-function formatFullMeta(series) {
-  // Calculate rating from ratingBreakdown if available
-  let rating = series.rating;
-  if (!rating && series.ratingBreakdown) {
-    const breakdown = series.ratingBreakdown;
-    rating = breakdown.hmm || breakdown.htv || breakdown.hse || null;
-  }
-  
-  const meta = {
-    id: series.id,
-    type: 'series',
-    name: series.name,
-    poster: series.poster,
-    posterShape: 'poster',
-    background: series.background || series.poster,
-    genres: series.genres || [],
-    description: series.description,
-    runtime: rating ? `★ ${Number(rating).toFixed(1)}` : '★ N/A',
-    releaseInfo: series.year || series.releaseInfo || undefined,
-    director: series.studio ? [series.studio] : undefined
-  };
-  
-  // Build links for Stremio UI (clickable genres and studio)
-  const links = [];
-  if (series.genres && series.genres.length > 0) {
-    for (const genre of series.genres) {
-      links.push({
-        name: genre,
-        category: 'Genres',
-        url: `stremio:///search?search=${encodeURIComponent(genre)}`
-      });
-    }
-  }
-  if (series.studio) {
-    links.push({
-      name: series.studio,
-      category: 'Studio',
-      url: `stremio:///search?search=${encodeURIComponent(series.studio)}`
-    });
-  }
-  if (links.length > 0) {
-    meta.links = links;
-  }
-  
-  if (series.episodes && series.episodes.length > 0) {
-    meta.videos = series.episodes.map((ep, idx) => ({
-      id: ep.id || `${series.id}:${idx + 1}`,
-      title: ep.title || `Episode ${idx + 1}`,
-      season: 1,
-      episode: ep.number || idx + 1,
-      // Database stores ep.released (not ep.releaseDate)
-      released: ep.released || ep.releaseDate || ep.lastUpdated || series.lastUpdated,
-      // Database stores ep.poster (not ep.thumbnail)
-      thumbnail: ep.poster || ep.thumbnail || series.poster
-    }));
-  }
-  
-  return meta;
-}
-
-function getRandomUserAgent() {
-  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
-}
-
-// ============================================================================
-// VIDEO PROXY HANDLER - HentaiSea IP-restricted videos
-// ============================================================================
-
-/**
- * Video proxy for HentaiSea streams
- * 
- * HentaiSea videos are IP-restricted - the authentication tokens are tied to
- * the IP address that requested them. This proxy:
- * 1. Fetches fresh authentication from HentaiSea
- * 2. Streams the video through the worker so users can play it
- * 
- * @param {Request} request - Incoming request (for Range header support)
- * @param {string} jwplayerUrl - JWPlayer URL to extract video from
- * @param {string} episodeSlug - Episode slug as fallback
- */
-async function handleVideoProxy(request, jwplayerUrl, episodeSlug) {
-  try {
-    let videoUrl = null;
-    
-    // Method 1: Extract video URL from jwplayer URL
-    if (jwplayerUrl) {
-      console.log(`[VideoProxy] Fetching fresh auth from jwplayer...`);
-      
-      try {
-        const jwResponse = await fetch(jwplayerUrl, {
-          headers: {
-            'User-Agent': getRandomUserAgent(),
-            'Referer': 'https://hentaisea.com/',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-          }
-        });
-        
-        if (jwResponse.ok) {
-          const jwHtml = await jwResponse.text();
-          
-          // Method 1a: Look for file pattern in JWPlayer config
-          const fileMatch = jwHtml.match(/"file"\s*:\s*"([^"]+)"/);
-          if (fileMatch) {
-            videoUrl = fileMatch[1].replace(/\\\//g, '/');
-            console.log(`[VideoProxy] Got video URL from file pattern`);
-          }
-          
-          // Method 1b: Look for source= parameter in URL
-          if (!videoUrl) {
-            const sourceMatch = jwHtml.match(/source=([^&'"]+)/);
-            if (sourceMatch) {
-              videoUrl = decodeURIComponent(sourceMatch[1]);
-              console.log(`[VideoProxy] Got video URL from source pattern`);
-            }
-          }
-        }
-      } catch (e) {
-        console.log(`[VideoProxy] JWPlayer fetch failed: ${e.message}`);
-      }
-    }
-    
-    // Method 2: Fetch from episode page if no jwplayer URL or it failed
-    if (!videoUrl && episodeSlug) {
-      console.log(`[VideoProxy] Trying episode-based fetch for: ${episodeSlug}`);
-      
-      try {
-        const episodeUrl = `https://hentaisea.com/episodes/${episodeSlug}/`;
-        
-        const epResponse = await fetch(episodeUrl, {
-          headers: {
-            'User-Agent': getRandomUserAgent(),
-            'Referer': 'https://hentaisea.com/',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-          }
-        });
-        
-        if (epResponse.ok) {
-          const epHtml = await epResponse.text();
-          
-          // Find post ID for AJAX call
-          const postIdMatch = epHtml.match(/data-post=['"](\d+)['"]/);
-          const numeMatch = epHtml.match(/data-nume=['"](\d+)['"]/);
-          
-          if (postIdMatch && numeMatch) {
-            const formData = new URLSearchParams({
-              action: 'doo_player_ajax',
-              post: postIdMatch[1],
-              nume: numeMatch[1],
-              type: 'tv'
-            });
-            
-            const ajaxResponse = await fetch('https://hentaisea.com/wp-admin/admin-ajax.php', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': getRandomUserAgent(),
-                'Referer': episodeUrl,
-                'X-Requested-With': 'XMLHttpRequest'
-              },
-              body: formData.toString()
-            });
-            
-            if (ajaxResponse.ok) {
-              const ajaxText = await ajaxResponse.text();
-              
-              // Extract jwplayer URL from AJAX response
-              const iframeMatch = ajaxText.match(/src=['"]([^'"]+jwplayer[^'"]+)['"]/);
-              if (iframeMatch) {
-                let jwUrl = iframeMatch[1];
-                if (jwUrl.startsWith('//')) jwUrl = 'https:' + jwUrl;
-                
-                // Fetch the jwplayer page
-                const jwResp = await fetch(jwUrl, {
-                  headers: {
-                    'User-Agent': getRandomUserAgent(),
-                    'Referer': 'https://hentaisea.com/'
-                  }
-                });
-                
-                if (jwResp.ok) {
-                  const jwContent = await jwResp.text();
-                  const fileMatch = jwContent.match(/"file"\s*:\s*"([^"]+)"/);
-                  if (fileMatch) {
-                    videoUrl = fileMatch[1].replace(/\\\//g, '/');
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.log(`[VideoProxy] Episode fetch failed: ${e.message}`);
-      }
-    }
-    
-    if (!videoUrl) {
-      return new Response('Could not find video URL', { 
-        status: 404, 
-        headers: CORS_HEADERS 
-      });
-    }
-    
-    console.log(`[VideoProxy] Streaming video...`);
-    
-    // Get Range header from original request for seeking support
-    const rangeHeader = request.headers.get('Range');
-    
-    // Fetch the video and stream it through
-    const videoResponse = await fetch(videoUrl, {
-      headers: {
-        'User-Agent': getRandomUserAgent(),
-        'Referer': 'https://hentaisea.com/',
-        'Accept': '*/*',
-        ...(rangeHeader ? { 'Range': rangeHeader } : {})
-      }
-    });
-    
-    if (!videoResponse.ok && videoResponse.status !== 206) {
-      return new Response(`Video fetch failed: ${videoResponse.status}`, {
-        status: videoResponse.status,
-        headers: CORS_HEADERS
-      });
-    }
-    
-    // Build response headers
-    const responseHeaders = new Headers(CORS_HEADERS);
-    responseHeaders.set('Content-Type', videoResponse.headers.get('Content-Type') || 'video/mp4');
-    responseHeaders.set('Accept-Ranges', 'bytes');
-    
-    if (videoResponse.headers.get('Content-Length')) {
-      responseHeaders.set('Content-Length', videoResponse.headers.get('Content-Length'));
-    }
-    if (videoResponse.headers.get('Content-Range')) {
-      responseHeaders.set('Content-Range', videoResponse.headers.get('Content-Range'));
-    }
-    
-    // Stream the video body
-    return new Response(videoResponse.body, {
-      status: videoResponse.status,
-      headers: responseHeaders
-    });
-    
-  } catch (error) {
-    console.error(`[VideoProxy] Error: ${error.message}`);
-    return new Response(`Video proxy error: ${error.message}`, {
-      status: 500,
-      headers: CORS_HEADERS
-    });
-  }
-}
-
-/**
- * Proxy handler for incremental database updates
- * Fetches external URLs through Cloudflare to bypass blocks
- */
-async function handleProxy(targetUrl) {
-  try {
-    const response = await fetch(targetUrl, {
-      headers: {
-        'User-Agent': getRandomUserAgent(),
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache'
-      },
-      cf: {
-        cacheTtl: 60, // Cache for 1 minute
-        cacheEverything: true
-      }
-    });
-    
-    if (!response.ok) {
-      return new Response(JSON.stringify({ error: `HTTP ${response.status}` }), {
-        status: response.status,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json', 'X-Proxied-Status': response.status.toString() }
-      });
-    }
-    
-    const body = await response.text();
-    
-    return new Response(body, {
-      status: 200,
-      headers: {
-        ...CORS_HEADERS,
-        'Content-Type': response.headers.get('Content-Type') || 'text/html',
-        'X-Proxied-Status': '200'
-      }
-    });
-  } catch (error) {
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 500,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
-    });
-  }
-}
-
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
-  });
-}
