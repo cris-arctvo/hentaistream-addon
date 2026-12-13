@@ -740,82 +740,70 @@ async function getHentaiMamaStreams(episodeId) {
 async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
   try {
     const episodeSlug = episodeId.replace('hse-', '');
-    const pageUrl = `https://hentaisea.com/episodes/${episodeSlug}/`;
-    
+    const urlsToTry = [
+      `https://hentaisea.com/video/${episodeSlug}`,
+      `https://hentaisea.com/episodes/${episodeSlug}/`
+    ];
+
+    let html = null;
+    let pageUrl = urlsToTry[0];
+
     console.log(`[HentaiSea] Fetching streams for: ${episodeSlug}`);
-    
-    const pageResponse = await fetch(pageUrl, {
-      headers: {
-        'User-Agent': getRandomUserAgent(),
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+
+    for (const candidateUrl of urlsToTry) {
+      const pageResponse = await fetch(candidateUrl, {
+        headers: {
+          'User-Agent': getRandomUserAgent(),
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Referer': 'https://hentaisea.com/online-stream/'
+        },
+        redirect: 'follow'
+      });
+
+      if (pageResponse.ok) {
+        html = await pageResponse.text();
+        pageUrl = candidateUrl;
+        break;
       }
-    });
-    
-    if (!pageResponse.ok) {
-      if (pageResponse.status === 404) {
-        return jsonResponse({ streams: [] });
+
+      if (pageResponse.status !== 404) {
+        throw new Error(`Page fetch failed: ${pageResponse.status}`);
       }
-      throw new Error(`Page fetch failed: ${pageResponse.status}`);
     }
-    
-    const html = await pageResponse.text();
-    const streams = [];
-    
-    const postIdMatch = html.match(/data-post=['"](\d+)['"]/);
-    const numeMatch = html.match(/data-nume=['"](\d+)['"]/);
-    const typeMatch = html.match(/data-type=['"]([^'"]+)['"]/);
-    
-    if (postIdMatch && numeMatch) {
-      console.log(`[HentaiSea] Trying AJAX: post=${postIdMatch[1]}, nume=${numeMatch[1]}`);
-      
-      try {
-        const formData = new URLSearchParams({
-          action: 'doo_player_ajax',
-          post: postIdMatch[1],
-          nume: numeMatch[1],
-          type: typeMatch ? typeMatch[1] : 'tv'
-        });
-        
-        const ajaxResponse = await fetch('https://hentaisea.com/wp-admin/admin-ajax.php', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'User-Agent': getRandomUserAgent(),
-            'Referer': pageUrl,
-            'X-Requested-With': 'XMLHttpRequest'
-          },
-          body: formData.toString()
-        });
-        
-        if (ajaxResponse.ok) {
-          const responseText = await ajaxResponse.text();
-          let embedUrl = null;
-          
-          try {
-            const parsed = JSON.parse(responseText);
-            if (parsed.embed_url) embedUrl = parsed.embed_url;
-          } catch {}
-          
-          if (!embedUrl) {
-            const iframeSrcMatch = responseText.match(/src=["']([^"']+)["']/);
-            if (iframeSrcMatch) embedUrl = iframeSrcMatch[1].replace(/\\\//g, '/');
-          }
-          
-          if (embedUrl) {
-            if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl;
-            console.log(`[HentaiSea] Found embed URL - using proxy`);
-            streams.push({
-              url: `${workerOrigin}/video-proxy?jwplayer=${encodeURIComponent(embedUrl)}`,
-              title: 'HentaiSea MP4',
-              isProxied: true
-            });
-          }
+
+    if (!html) {
+      return jsonResponse({ streams: [] });
+    }
+
+    const directMedia = [
+      ...new Set(
+        [...html.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:mp4|m3u8)(?:[^"'\\\s<>]*)/gi)].map((m) =>
+          m[0].replace(/\\\//g, '/')
+        )
+      )
+    ].filter((u) => !u.includes('thumbnail') && !u.includes('poster'));
+
+    const streams = directMedia.map((mediaUrl, idx) => ({
+      name: 'HentaiSea',
+      title: directMedia.length > 1 ? `HD Stream ${idx + 1}` : 'HD',
+      url: mediaUrl,
+      behaviorHints: {
+        notWebReady: mediaUrl.includes('.m3u8') || false,
+        proxyHeaders: {
+          request: { Referer: pageUrl }
         }
-      } catch (ajaxErr) {
-        console.log(`[HentaiSea] AJAX failed: ${ajaxErr.message}`);
       }
-    }
-    
+    }));
+
+    console.log(`[HentaiSea] Found ${streams.length} streams`);
+
+    return jsonResponse({ streams });
+  } catch (error) {
+    console.error(`[HentaiSea] Error: ${error.message}`);
+    return jsonResponse({ streams: [], error: error.message });
+  }
+}
     if (streams.length === 0) {
       const directIframe = html.match(/<iframe[^>]+src=["']([^"']+(?:jwplayer|player|embed)[^"']+)["']/i);
       if (directIframe) {
