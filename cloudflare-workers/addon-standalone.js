@@ -1091,18 +1091,26 @@ async function getHentainiStreams(episodeId) {
     }
 
     const blockedHosts = ['mediafire.com', 'fireload.com'];
+    const normalizedHtml = html.replace(/\\"/g, '"').replace(/\\\//g, '/');
+
     const rawCandidates = [
       ...new Set(
-        [...html.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mp4)(?:[^"'\\\s<>]*)/gi)].map((m) =>
-          m[0].replace(/\\\//g, '/')
+        [...normalizedHtml.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mp4)(?:[^"'\\\s<>]*)/gi)].map(
+          (m) => m[0]
         )
       )
     ].filter((u) => {
       if (!u || u === 'https://www.mp4' || u === 'http://www.mp4') return false;
       if (u.includes('thumbnail') || u.includes('poster')) return false;
       const lower = u.toLowerCase();
-      if (lower.endsWith('.html') || lower.includes('.html?')) return false;
+      if (lower.includes('.html') || lower.includes('/embed/')) return false;
       return !blockedHosts.some((host) => lower.includes(host));
+    });
+
+    rawCandidates.sort((a, b) => {
+      const aHls = a.toLowerCase().includes('.m3u8') ? 1 : 0;
+      const bHls = b.toLowerCase().includes('.m3u8') ? 1 : 0;
+      return bHls - aHls;
     });
 
     const filteredCandidates = episodeNum
