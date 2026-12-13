@@ -1,7 +1,7 @@
 name = "hentaistream-addon"
 main = "addon-standalone.js"
 compatibility_date = "2024-01-01"
-account_id = "2c464e48f0ca4f1e84c7e43e4fd913dd"
+account_id = "d7e84d4f2089d0725289a6246744f3ba"
 
 [vars]
 ENVIRONMENT = "production"
