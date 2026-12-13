@@ -547,19 +547,31 @@ async function handleStream(path, workerOrigin = '') {
     });
   });
   
-  // If no series found or no providers, fall back to single provider
+  // If no series found or no providers, fall back to single provider + Sukebei
   if (!seriesItem || !seriesItem.providers || seriesItem.providers.length === 0) {
     console.log(`[Stream] No multi-provider data found, using primary: ${primaryProvider}`);
+    let singleStreams = [];
     if (primaryProvider === 'hmm') {
-      return await getHentaiMamaStreams(id);
+      singleStreams = (await (await getHentaiMamaStreams(id)).json()).streams || [];
     } else if (primaryProvider === 'hse') {
-      return await getHentaiSeaStreams(id, workerOrigin);
+      singleStreams = (await (await getHentaiSeaStreams(id, workerOrigin)).json()).streams || [];
     } else if (primaryProvider === 'htv') {
-      return await getHentaiTVStreams(id);
+      singleStreams = (await (await getHentaiTVStreams(id)).json()).streams || [];
     } else if (primaryProvider === 'hni') {
-      return await getHentainiStreams(id);
+      singleStreams = (await (await getHentainiStreams(id)).json()).streams || [];
     }
-    return jsonResponse({ streams: [] });
+
+    try {
+      const fallbackTitle = seriesSlug.replace(/-/g, ' ');
+      const sukebeiStreams = await getSukebeiStreams(fallbackTitle, episodeNum);
+      if (sukebeiStreams.length > 0) {
+        singleStreams.push(...sukebeiStreams);
+      }
+    } catch (err) {
+      console.log(`[Stream] sukebei fallback failed: ${err.message}`);
+    }
+
+    return jsonResponse({ streams: singleStreams });
   }
   
   // Fetch streams from ALL available providers
@@ -615,6 +627,17 @@ async function handleStream(path, workerOrigin = '') {
     } catch (err) {
       console.log(`[Stream] hni fallback failed: ${err.message}`);
     }
+  }
+
+  // Append Sukebei RSS torrent streams using catalog seriesItem.name or seriesSlug
+  try {
+    const searchTitle = seriesItem?.name || seriesSlug.replace(/-/g, ' ');
+    const sukebeiStreams = await getSukebeiStreams(searchTitle, episodeNum);
+    if (sukebeiStreams.length > 0) {
+      allStreams.push(...sukebeiStreams);
+    }
+  } catch (err) {
+    console.log(`[Stream] sukebei failed: ${err.message}`);
   }
 
   console.log(`[Stream] Total streams from all providers: ${allStreams.length}`);
@@ -1153,6 +1176,117 @@ async function getHentainiStreams(episodeId) {
     console.error(`[Hentaini] Error: ${error.message}`);
     return jsonResponse({ streams: [], error: error.message });
   }
+}
+
+// ============================================================================
+// SUKEBEI (NYAA) SCRAPER
+// ============================================================================
+
+const SUKEBEI_TRACKERS = [
+  'tracker:http://nyaa.tracker.wf:7777/announce',
+  'tracker:udp://open.stealth.si:80/announce',
+  'tracker:udp://tracker.opentrackr.org:1337/announce',
+  'tracker:udp://exodus.desync.com:6969/announce',
+  'tracker:udp://tracker.torrent.eu.org:451/announce'
+];
+
+function decodeXmlEntities(str) {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function matchesEpisodeNumber(title, episodeNum) {
+  if (!episodeNum) return true;
+  const ep = parseInt(episodeNum, 10);
+  const padded = String(ep).padStart(2, '0');
+  const cleanTitle = title.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ');
+
+  const explicitEpRegex = new RegExp(
+    `(?:^|[\\s._-])(?:ep(?:isode)?|ova|ona|vol)?\\s*0?${ep}(?:v\\d)?(?:[\\s._-]|$)`,
+    'i'
+  );
+  if (explicitEpRegex.test(cleanTitle)) return true;
+
+  const rangeMatch = cleanTitle.match(/(?:^|[\s._-])(\d{1,2})\s*[-~]\s*(\d{1,2})(?:[\s._-]|$)/);
+  if (rangeMatch) {
+    const start = parseInt(rangeMatch[1], 10);
+    const end = parseInt(rangeMatch[2], 10);
+    if (ep >= start && ep <= end) return true;
+  }
+
+  return /\b(?:complete|batch|uncensored\s*pack)\b/i.test(cleanTitle) || cleanTitle.includes(padded);
+}
+
+async function getSukebeiStreams(seriesName, episodeNum) {
+  const cleanQuery = (seriesName || '')
+    .replace(/[?!:;()[\]"']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanQuery) return [];
+
+  const rssUrl = `https://sukebei.nyaa.si/?page=rss&c=1_1&q=${encodeURIComponent(cleanQuery)}`;
+  console.log(`[Sukebei] Searching RSS: ${rssUrl}`);
+
+  const response = await fetch(rssUrl, {
+    headers: {
+      'User-Agent': getRandomUserAgent(),
+      'Accept': 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+    }
+  });
+
+  if (!response.ok) {
+    console.log(`[Sukebei] HTTP ${response.status}`);
+    return [];
+  }
+
+  const xml = await response.text();
+  const itemMatches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)];
+  const parsedItems = [];
+
+  for (const match of itemMatches) {
+    const block = match[1];
+    const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
+    const hashMatch = block.match(/<nyaa:infoHash>([a-fA-F0-9]{40})<\/nyaa:infoHash>/i);
+    const seedersMatch = block.match(/<nyaa:seeders>(\d+)<\/nyaa:seeders>/i);
+    const sizeMatch = block.match(/<nyaa:size>([\s\S]*?)<\/nyaa:size>/i);
+
+    if (!titleMatch || !hashMatch) continue;
+
+    const title = decodeXmlEntities(titleMatch[1].trim());
+    const infoHash = hashMatch[1].toLowerCase();
+    const seeders = seedersMatch ? parseInt(seedersMatch[1], 10) : 0;
+    const size = sizeMatch ? sizeMatch[1].trim() : '';
+
+    if (seeders <= 0) continue;
+
+    parsedItems.push({
+      title,
+      infoHash,
+      seeders,
+      size,
+      epMatch: matchesEpisodeNumber(title, episodeNum)
+    });
+  }
+
+  const epFiltered = parsedItems.filter((item) => item.epMatch);
+  const candidates = epFiltered.length > 0 ? epFiltered : parsedItems;
+
+  candidates.sort((a, b) => b.seeders - a.seeders);
+
+  return candidates.slice(0, 8).map((item) => ({
+    name: `Sukebei\n👤 ${item.seeders}`,
+    title: `${item.title}${item.size ? `\n💾 ${item.size}` : ''}`,
+    infoHash: item.infoHash,
+    sources: [...SUKEBEI_TRACKERS, `dht:${item.infoHash}`],
+    behaviorHints: {
+      bingeGroup: `sukebei-${cleanQuery.toLowerCase().replace(/\s+/g, '-')}`
+    }
+  }));
 }
 
 // ============================================================================
