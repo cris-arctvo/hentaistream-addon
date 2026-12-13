@@ -890,23 +890,28 @@ async function getHentaiTVStreams(episodeId) {
             }
           });
           
-          if (nhResponse.ok) {
+         if (nhResponse.ok) {
             const nhHtml = await nhResponse.text();
-            const dataIdMatch = nhHtml.match(/data-id=["']([^"']+)/);
-            if (dataIdMatch) {
-              const urlMatch = dataIdMatch[1].match(/u=([^&]+)/);
-              if (urlMatch) {
-                try {
-                  const videoUrl = atob(urlMatch[1]);
-                  if (videoUrl.includes('.mp4') || videoUrl.includes('.m3u8')) {
-                    streams.push({ url: videoUrl, title: 'HentaiTV HD' });
-                  }
-                } catch {}
-              }
+
+            // 1. Decode any u=<base64> parameter (in data-id, player.php, or iframe src)
+            const uMatches = [...nhHtml.matchAll(/[?&]u=([A-Za-z0-9%+/=_-]+)/g)];
+            for (const m of uMatches) {
+              try {
+                const b64 = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
+                const videoUrl = atob(b64);
+                if (videoUrl.startsWith('http') && (videoUrl.includes('.mp4') || videoUrl.includes('.m3u8'))) {
+                  streams.push({ url: videoUrl, title: 'HentaiTV HD' });
+                  break;
+                }
+              } catch {}
             }
+
+            // 2. Fallback: extract direct .mp4 or .m3u8 URLs from nhplayer HTML
             if (streams.length === 0) {
-              const sources = extractVideoSources(nhHtml);
-              streams.push(...sources.map(s => ({ url: s.file, title: 'HentaiTV HD' })));
+              const directMatch = nhHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
+              if (directMatch) {
+                streams.push({ url: directMatch[0].replace(/\\\//g, '/'), title: 'HentaiTV HD' });
+              }
             }
           }
         } catch (e) {
