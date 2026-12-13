@@ -877,13 +877,13 @@ async function getHentaiTVStreams(episodeId) {
     if (response.ok) {
       const html = await response.text();
       
-      const nhplayerMatch = html.match(/nhplayer\.com\/v\/([a-zA-Z0-9]+)/);
+      const nhplayerMatch = html.match(/nhplayer\.com\/v\/([a-zA-Z0-9_-]+)/);
       if (nhplayerMatch) {
         const nhplayerId = nhplayerMatch[1];
         console.log(`[HentaiTV] Found nhplayer ID: ${nhplayerId}`);
         
         try {
-          const nhResponse = await fetch(`https://nhplayer.com/v/${nhplayerId}/`, {
+          const nhResponse = await fetch(`https://nhplayer.com/v/${nhplayerId}`, {
             headers: {
               'User-Agent': ua,
               'Referer': 'https://hentai.tv/'
