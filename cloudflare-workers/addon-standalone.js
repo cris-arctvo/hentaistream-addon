@@ -567,15 +567,15 @@ async function handleStream(path, workerOrigin = '') {
   
   const allStreams = [];
   
-  for (const provider of seriesItem.providers) {
+ for (const provider of seriesItem.providers) {
     const providerSlug = seriesItem.providerSlugs[provider];
     if (!providerSlug) continue;
-    
+
     const episodeId = `${provider}-${providerSlug}-episode-${episodeNum}`;
-    
+
     try {
       let providerStreams = [];
-      
+
       if (provider === 'hmm') {
         const response = await getHentaiMamaStreams(episodeId);
         const data = await response.json();
@@ -593,20 +593,21 @@ async function handleStream(path, workerOrigin = '') {
         const data = await response.json();
         providerStreams = data.streams || [];
       }
-      
+
       console.log(`[Stream] ${provider}: Found ${providerStreams.length} streams`);
       allStreams.push(...providerStreams);
-      
     } catch (err) {
       console.log(`[Stream] ${provider} failed: ${err.message}`);
     }
   }
 
-  // Fallback: if catalog entry omitted hni, still try direct Hentaini lookup when requested
+  // Fallback: query Hentaini using seriesSlug + episodeNum even if catalog.json omits hni
   const hasHniStream = allStreams.some((s) => s.name && s.name.toLowerCase().includes('hentaini'));
-  if (!hasHniStream && primaryProvider === 'hni') {
+  if (!hasHniStream) {
     try {
-      const hniResponse = await getHentainiStreams(id);
+      const hniSlug = seriesItem?.providerSlugs?.hni || seriesSlug;
+      const hniEpisodeId = `hni-${hniSlug}-episode-${episodeNum}`;
+      const hniResponse = await getHentainiStreams(hniEpisodeId);
       const hniData = await hniResponse.json();
       if (Array.isArray(hniData.streams) && hniData.streams.length > 0) {
         allStreams.push(...hniData.streams);
@@ -615,9 +616,9 @@ async function handleStream(path, workerOrigin = '') {
       console.log(`[Stream] hni fallback failed: ${err.message}`);
     }
   }
-  
+
   console.log(`[Stream] Total streams from all providers: ${allStreams.length}`);
-  
+
   return jsonResponse({ streams: allStreams });
 }
 
