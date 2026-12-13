@@ -890,10 +890,10 @@ async function getHentaiTVStreams(episodeId) {
             }
           });
           
-         if (nhResponse.ok) {
+        if (nhResponse.ok) {
             const nhHtml = await nhResponse.text();
 
-            // 1. Decode any u=<base64> parameter (in data-id, player.php, or iframe src)
+            // 1. Decode any u=<base64> parameter if present
             const uMatches = [...nhHtml.matchAll(/[?&]u=([A-Za-z0-9%+/=_-]+)/g)];
             for (const m of uMatches) {
               try {
@@ -906,13 +906,39 @@ async function getHentaiTVStreams(episodeId) {
               } catch {}
             }
 
-            // 2. Fallback: extract direct .mp4 or .m3u8 URLs from nhplayer HTML
+            // 2. Follow data-id (player.php) and extract the actual video file URL
+            if (streams.length === 0) {
+              const dataIdMatch = nhHtml.match(/data-id=["']([^"']+)["']/);
+              if (dataIdMatch) {
+                let playerUrl = dataIdMatch[1].replace(/&amp;/g, '&');
+                if (playerUrl.startsWith('//')) playerUrl = 'https:' + playerUrl;
+                else if (playerUrl.startsWith('/')) playerUrl = 'https://nhplayer.com' + playerUrl;
+                else if (!playerUrl.startsWith('http')) playerUrl = 'https://nhplayer.com/' + playerUrl;
+
+                const playerResp = await fetch(playerUrl, {
+                  headers: { 'User-Agent': ua, 'Referer': `https://nhplayer.com/v/${nhplayerId}` }
+                });
+                if (playerResp.ok) {
+                  const playerHtml = await playerResp.text();
+                  const fileMatch = playerHtml.match(/file\s*:\s*["']([^"']+)["']/) ||
+                                    playerHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
+                  if (fileMatch) {
+                    const videoUrl = (fileMatch[1] || fileMatch[0]).replace(/\\\//g, '/');
+                    streams.push({ url: videoUrl, title: 'HentaiTV HD' });
+                  }
+                }
+              }
+            }
+
+            // 3. Fallback: direct .mp4/.m3u8 in nhplayer HTML
             if (streams.length === 0) {
               const directMatch = nhHtml.match(/https?:\/\/[^"'\s\\]+?\.(?:mp4|m3u8)(?:[^"'\s\\]*)/i);
               if (directMatch) {
                 streams.push({ url: directMatch[0].replace(/\\\//g, '/'), title: 'HentaiTV HD' });
               }
             }
+          } else {
+            console.log(`[HentaiTV] nhplayer HTTP ${nhResponse.status}`);
           }
         } catch (e) {
           console.log(`[HentaiTV] nhplayer fetch failed: ${e.message}`);
