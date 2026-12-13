@@ -567,7 +567,7 @@ async function handleStream(path, workerOrigin = '') {
   
   const allStreams = [];
   
- for (const provider of seriesItem.providers) {
+  for (const provider of seriesItem.providers) {
     const providerSlug = seriesItem.providerSlugs[provider];
     if (!providerSlug) continue;
 
@@ -1101,6 +1101,7 @@ async function getHentainiStreams(episodeId) {
       if (!u || u === 'https://www.mp4' || u === 'http://www.mp4') return false;
       if (u.includes('thumbnail') || u.includes('poster')) return false;
       const lower = u.toLowerCase();
+      if (lower.endsWith('.html') || lower.includes('.html?')) return false;
       return !blockedHosts.some((host) => lower.includes(host));
     });
 
