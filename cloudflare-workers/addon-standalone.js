@@ -556,6 +556,8 @@ async function handleStream(path, workerOrigin = '') {
       return await getHentaiSeaStreams(id, workerOrigin);
     } else if (primaryProvider === 'htv') {
       return await getHentaiTVStreams(id);
+    } else if (primaryProvider === 'hni') {
+      return await getHentainiStreams(id);
     }
     return jsonResponse({ streams: [] });
   }
@@ -586,6 +588,10 @@ async function handleStream(path, workerOrigin = '') {
         const response = await getHentaiTVStreams(episodeId);
         const data = await response.json();
         providerStreams = data.streams || [];
+      } else if (provider === 'hni') {
+        const response = await getHentainiStreams(episodeId);
+        const data = await response.json();
+        providerStreams = data.streams || [];
       }
       
       console.log(`[Stream] ${provider}: Found ${providerStreams.length} streams`);
@@ -593,20 +599,6 @@ async function handleStream(path, workerOrigin = '') {
       
     } catch (err) {
       console.log(`[Stream] ${provider} failed: ${err.message}`);
-    }
-  }
-
-  // Fallback: if catalog entry omitted htv, still try direct HentaiTV lookup when requested
-  const hasHtvStream = allStreams.some((s) => s.name && s.name.toLowerCase().includes('hentaitv'));
-  if (!hasHtvStream && primaryProvider === 'htv') {
-    try {
-      const htvResponse = await getHentaiTVStreams(id);
-      const htvData = await htvResponse.json();
-      if (Array.isArray(htvData.streams) && htvData.streams.length > 0) {
-        allStreams.push(...htvData.streams);
-      }
-    } catch (err) {
-      console.log(`[Stream] htv fallback failed: ${err.message}`);
     }
   }
   
@@ -1031,6 +1023,112 @@ function generateHtvVideoSlugVariations(episodeSlug) {
   }
   
   return variations;
+}
+
+// ============================================================================
+// HENTAINI SCRAPER (PATCHED)
+// ============================================================================
+
+async function getHentainiStreams(episodeId) {
+  try {
+    const cleanId = episodeId.replace('hni-', '');
+    const epMatch = cleanId.match(/^(.+)-episode-(\d+)$/);
+    const seriesSlug = epMatch ? epMatch[1] : cleanId;
+    const episodeNum = epMatch ? epMatch[2] : null;
+    const ua = getRandomUserAgent();
+
+    console.log(`[Hentaini] Fetching streams for: ${cleanId}`);
+
+    const urlsToTry = episodeNum
+      ? [
+          `https://hentaini.com/h/${seriesSlug}/${episodeNum}`,
+          `https://hentaini.com/h/${cleanId}`
+        ]
+      : [`https://hentaini.com/h/${cleanId}`];
+
+    let html = null;
+    let pageUrl = urlsToTry[0];
+
+    for (const candidateUrl of urlsToTry) {
+      const response = await fetch(candidateUrl, {
+        headers: {
+          'User-Agent': ua,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Referer': 'https://hentaini.com/'
+        },
+        redirect: 'follow'
+      });
+
+      if (response.ok) {
+        html = await response.text();
+        pageUrl = response.url || candidateUrl;
+        break;
+      }
+
+      if (response.status !== 404) {
+        throw new Error(`Page fetch failed: ${response.status}`);
+      }
+    }
+
+    if (!html) {
+      return jsonResponse({ streams: [] });
+    }
+
+    const blockedHosts = ['mediafire.com', 'fireload.com'];
+    const rawCandidates = [
+      ...new Set(
+        [...html.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:m3u8|mp4)(?:[^"'\\\s<>]*)/gi)].map((m) =>
+          m[0].replace(/\\\//g, '/')
+        )
+      )
+    ].filter((u) => {
+      if (!u || u === 'https://www.mp4' || u === 'http://www.mp4') return false;
+      if (u.includes('thumbnail') || u.includes('poster')) return false;
+      const lower = u.toLowerCase();
+      return !blockedHosts.some((host) => lower.includes(host));
+    });
+
+    const filteredCandidates = episodeNum
+      ? rawCandidates.filter((u) => {
+          const m3u8EpMatch = u.match(/\/\d+\/(\d+)-(\d+)\.m3u8/i);
+          if (m3u8EpMatch) {
+            return m3u8EpMatch[2] === episodeNum;
+          }
+          const mp4EpMatch = u.match(/%20(\d+)\.mp4|_(\d+)\.mp4|-(\d+)\.mp4/i);
+          if (mp4EpMatch) {
+            const num = mp4EpMatch[1] || mp4EpMatch[2] || mp4EpMatch[3];
+            return num === episodeNum;
+          }
+          return true;
+        })
+      : rawCandidates;
+
+    const finalUrls = filteredCandidates.length > 0 ? filteredCandidates : rawCandidates;
+
+    const streams = finalUrls.map((mediaUrl, idx) => {
+      const isHls = mediaUrl.toLowerCase().includes('.m3u8');
+      return {
+        name: 'Hentaini',
+        title: isHls
+          ? `HLS ${finalUrls.length > 1 ? idx + 1 : 'HD'}`
+          : `MP4 ${finalUrls.length > 1 ? idx + 1 : 'HD'}`,
+        url: mediaUrl,
+        behaviorHints: {
+          notWebReady: isHls,
+          proxyHeaders: {
+            request: { Referer: pageUrl }
+          }
+        }
+      };
+    });
+
+    console.log(`[Hentaini] Found ${streams.length} streams`);
+    return jsonResponse({ streams });
+  } catch (error) {
+    console.error(`[Hentaini] Error: ${error.message}`);
+    return jsonResponse({ streams: [], error: error.message });
+  }
 }
 
 // ============================================================================
