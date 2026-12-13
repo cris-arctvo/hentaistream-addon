@@ -804,35 +804,6 @@ async function getHentaiSeaStreams(episodeId, workerOrigin = '') {
     return jsonResponse({ streams: [], error: error.message });
   }
 }
-    if (streams.length === 0) {
-      const directIframe = html.match(/<iframe[^>]+src=["']([^"']+(?:jwplayer|player|embed)[^"']+)["']/i);
-      if (directIframe) {
-        let embedUrl = directIframe[1];
-        if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl;
-        streams.push({
-          url: `${workerOrigin}/video-proxy?jwplayer=${encodeURIComponent(embedUrl)}`,
-          title: 'HentaiSea MP4',
-          isProxied: true
-        });
-      }
-    }
-    
-    const formattedStreams = streams.map(s => ({
-      name: 'HentaiSea',
-      title: s.title || 'HD',
-      url: s.url,
-      behaviorHints: { notWebReady: false }
-    }));
-    
-    console.log(`[HentaiSea] Found ${formattedStreams.length} streams`);
-    
-    return jsonResponse({ streams: formattedStreams });
-    
-  } catch (error) {
-    console.error(`[HentaiSea] Error: ${error.message}`);
-    return jsonResponse({ streams: [], error: error.message });
-  }
-}
 
 // ============================================================================
 // HENTAITV SCRAPER (PATCHED)
@@ -878,7 +849,7 @@ async function getHentaiTVStreams(episodeId) {
             }
           });
           
-        if (nhResponse.ok) {
+          if (nhResponse.ok) {
             const nhHtml = await nhResponse.text();
 
             // 1. Decode any u=<base64> parameter if present
@@ -1223,78 +1194,42 @@ async function handleVideoProxy(request, jwplayerUrl, episodeSlug) {
       console.log(`[VideoProxy] Trying episode-based fetch for: ${episodeSlug}`);
       
       try {
-        const episodeUrl = `https://hentaisea.com/episodes/${episodeSlug}/`;
-        
-        const epResponse = await fetch(episodeUrl, {
-          headers: {
-            'User-Agent': getRandomUserAgent(),
-            'Referer': 'https://hentaisea.com/',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        const urlsToTry = [
+          `https://hentaisea.com/video/${episodeSlug}`,
+          `https://hentaisea.com/episodes/${episodeSlug}/`
+        ];
+
+        let epHtml = null;
+        let episodeUrl = urlsToTry[0];
+
+        for (const candidateUrl of urlsToTry) {
+          const epResponse = await fetch(candidateUrl, {
+            headers: {
+              'User-Agent': getRandomUserAgent(),
+              'Referer': 'https://hentaisea.com/',
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            },
+            redirect: 'follow'
+          });
+
+          if (epResponse.ok) {
+            epHtml = await epResponse.text();
+            episodeUrl = candidateUrl;
+            break;
           }
-        });
-        
-        if (epResponse.ok) {
-          const epHtml = await epResponse.text();
-          
-          const postIdMatch = epHtml.match(/data-post=['"](\d+)['"]/);
-          const numeMatch = epHtml.match(/data-nume=['"](\d+)['"]/);
-          const typeMatch = epHtml.match(/data-type=['"]([^'"]+)['"]/);
-          
-          if (postIdMatch && numeMatch) {
-            const formData = new URLSearchParams({
-              action: 'doo_player_ajax',
-              post: postIdMatch[1],
-              nume: numeMatch[1],
-              type: typeMatch ? typeMatch[1] : 'tv'
-            });
-            
-            const ajaxResponse = await fetch('https://hentaisea.com/wp-admin/admin-ajax.php', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': getRandomUserAgent(),
-                'Referer': episodeUrl,
-                'X-Requested-With': 'XMLHttpRequest'
-              },
-              body: formData.toString()
-            });
-            
-            if (ajaxResponse.ok) {
-              const ajaxText = await ajaxResponse.text();
-              let jwUrl = null;
-              
-              try {
-                const parsed = JSON.parse(ajaxText);
-                if (parsed.embed_url) jwUrl = parsed.embed_url;
-              } catch {}
-              
-              if (!jwUrl) {
-                const iframeMatch = ajaxText.match(/src=["']([^"']+)["']/);
-                if (iframeMatch) jwUrl = iframeMatch[1].replace(/\\\//g, '/');
-              }
-              
-              if (jwUrl) {
-                if (jwUrl.startsWith('//')) jwUrl = 'https:' + jwUrl;
-                
-                const jwResp = await fetch(jwUrl, {
-                  headers: {
-                    'User-Agent': getRandomUserAgent(),
-                    'Referer': 'https://hentaisea.com/'
-                  }
-                });
-                
-                if (jwResp.ok) {
-                  const jwContent = await jwResp.text();
-                  const fileMatch = jwContent.match(/"file"\s*:\s*"([^"]+)"/);
-                  if (fileMatch) {
-                    videoUrl = fileMatch[1].replace(/\\\//g, '/');
-                  } else {
-                    const sources = extractVideoSources(jwContent);
-                    if (sources.length > 0) videoUrl = sources[0].file;
-                  }
-                }
-              }
-            }
+        }
+
+        if (epHtml) {
+          const directMedia = [
+            ...new Set(
+              [...epHtml.matchAll(/https?:\/\/[^"'\\\s<>]+?\.(?:mp4|m3u8)(?:[^"'\\\s<>]*)/gi)].map((m) =>
+                m[0].replace(/\\\//g, '/')
+              )
+            )
+          ].filter((u) => !u.includes('thumbnail') && !u.includes('poster'));
+
+          if (directMedia.length > 0) {
+            videoUrl = directMedia[0];
           }
         }
       } catch (e) {
