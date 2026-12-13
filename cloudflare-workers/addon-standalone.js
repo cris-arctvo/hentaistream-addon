@@ -1179,7 +1179,7 @@ async function getHentainiStreams(episodeId) {
 }
 
 // ============================================================================
-// SUKEBEI (NYAA) SCRAPER + MULTI-FILE INDEX RESOLVER
+// SUKEBEI (NYAA) SCRAPER
 // ============================================================================
 
 const SUKEBEI_TRACKERS = [
@@ -1190,8 +1190,6 @@ const SUKEBEI_TRACKERS = [
   'tracker:udp://tracker.torrent.eu.org:451/announce'
 ];
 
-const torrentFileIdxCache = new Map();
-
 function decodeXmlEntities(str) {
   return str
     .replace(/&amp;/g, '&')
@@ -1199,13 +1197,6 @@ function decodeXmlEntities(str) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
-}
-
-function isPackOrRangeTitle(title) {
-  return (
-    /\b(?:complete|batch|uncensored\s*pack)\b/i.test(title) ||
-    /(?:^|[\s._-])\d{1,2}\s*[-~]\s*\d{1,2}(?:[\s._-]|$)/.test(title)
-  );
 }
 
 function matchesEpisodeNumber(title, episodeNum) {
@@ -1228,137 +1219,6 @@ function matchesEpisodeNumber(title, episodeNum) {
   }
 
   return /\b(?:complete|batch|uncensored\s*pack)\b/i.test(cleanTitle) || cleanTitle.includes(padded);
-}
-
-// Lightweight bencode decoder for extracting multi-file indexes from .torrent files
-function parseBencodeFiles(bytes) {
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  let pos = 0;
-
-  function readByteString() {
-    let colon = bytes.indexOf(58, pos); // ':'
-    if (colon === -1) throw new Error('Invalid bencode string');
-    const len = parseInt(decoder.decode(bytes.subarray(pos, colon)), 10);
-    if (isNaN(len) || len < 0) throw new Error('Invalid bencode length');
-    const start = colon + 1;
-    const end = start + len;
-    if (end > bytes.length) throw new Error('Bencode string out of bounds');
-    pos = end;
-    return bytes.subarray(start, end);
-  }
-
-  function readInt() {
-    pos += 1; // 'i'
-    const end = bytes.indexOf(101, pos); // 'e'
-    if (end === -1) throw new Error('Invalid bencode int');
-    const val = parseInt(decoder.decode(bytes.subarray(pos, end)), 10);
-    pos = end + 1;
-    return val;
-  }
-
-  function readValue() {
-    const b = bytes[pos];
-    if (b === 100) return readDict(); // 'd'
-    if (b === 108) return readList(); // 'l'
-    if (b === 105) return readInt();  // 'i'
-    if (b >= 48 && b <= 57) return readByteString(); // '0'-'9'
-    throw new Error(`Unexpected bencode byte ${b} at ${pos}`);
-  }
-
-  function readList() {
-    pos += 1; // 'l'
-    const arr = [];
-    while (pos < bytes.length && bytes[pos] !== 101) { // 'e'
-      arr.push(readValue());
-    }
-    if (pos >= bytes.length || bytes[pos] !== 101) throw new Error('Unterminated list');
-    pos += 1;
-    return arr;
-  }
-
-  function readDict() {
-    pos += 1; // 'd'
-    const obj = {};
-    while (pos < bytes.length && bytes[pos] !== 101) { // 'e'
-      const keyBytes = readByteString();
-      const key = decoder.decode(keyBytes);
-      obj[key] = readValue();
-    }
-    if (pos >= bytes.length || bytes[pos] !== 101) throw new Error('Unterminated dict');
-    pos += 1;
-    return obj;
-  }
-
-  const root = readValue();
-  const info = root && root.info;
-  if (!info || !Array.isArray(info.files)) {
-    return null;
-  }
-
-  return info.files.map((fileEntry, index) => {
-    const parts = Array.isArray(fileEntry.path)
-      ? fileEntry.path.map((p) => (p instanceof Uint8Array ? decoder.decode(p) : String(p)))
-      : [];
-    return {
-      index,
-      path: parts.join('/'),
-      length: typeof fileEntry.length === 'number' ? fileEntry.length : 0
-    };
-  });
-}
-
-async function resolveTorrentFileIndex(infoHash, episodeNum) {
-  if (!infoHash || !episodeNum) return undefined;
-  const ep = parseInt(episodeNum, 10);
-  if (isNaN(ep)) return undefined;
-
-  const cacheKey = `${infoHash}:${ep}`;
-  if (torrentFileIdxCache.has(cacheKey)) {
-    return torrentFileIdxCache.get(cacheKey);
-  }
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-
-    const torrentUrl = `https://sukebei.nyaa.si/download/${infoHash}.torrent`;
-    const resp = await fetch(torrentUrl, {
-      headers: { 'User-Agent': getRandomUserAgent() },
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-
-    if (!resp.ok) {
-      torrentFileIdxCache.set(cacheKey, undefined);
-      return undefined;
-    }
-
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    const files = parseBencodeFiles(buf);
-    if (!files || files.length === 0) {
-      torrentFileIdxCache.set(cacheKey, undefined);
-      return undefined;
-    }
-
-    const videoExtRegex = /\.(mkv|mp4|avi|webm|m4v)$/i;
-    const videoFiles = files.filter((f) => videoExtRegex.test(f.path));
-    const pool = videoFiles.length > 0 ? videoFiles : files;
-
-    const padded = String(ep).padStart(2, '0');
-    const epRegex = new RegExp(
-      `(?:^|[\\s._\\-/\\\\])(?:ep(?:isode)?|ova|ona)?\\s*(?:${padded}|0?${ep})(?:v\\d)?(?:[\\s._\\-]|\\.)`,
-      'i'
-    );
-
-    const matched = pool.find((f) => epRegex.test(f.path));
-    const resolvedIdx = matched ? matched.index : undefined;
-
-    torrentFileIdxCache.set(cacheKey, resolvedIdx);
-    return resolvedIdx;
-  } catch {
-    torrentFileIdxCache.set(cacheKey, undefined);
-    return undefined;
-  }
 }
 
 async function getSukebeiStreams(seriesName, episodeNum) {
@@ -1418,33 +1278,15 @@ async function getSukebeiStreams(seriesName, episodeNum) {
 
   candidates.sort((a, b) => b.seeders - a.seeders);
 
-  const topCandidates = candidates.slice(0, 8);
-
-  const enriched = await Promise.all(
-    topCandidates.map(async (item) => {
-      const fileIdx = isPackOrRangeTitle(item.title)
-        ? await resolveTorrentFileIndex(item.infoHash, episodeNum)
-        : undefined;
-
-      const streamObj = {
-        name: `Sukebei\n👤 ${item.seeders}`,
-        title: `${item.title}${episodeNum ? ` • Ep ${episodeNum}` : ''}${item.size ? `\n💾 ${item.size}` : ''}`,
-        infoHash: item.infoHash,
-        sources: [...SUKEBEI_TRACKERS, `dht:${item.infoHash}`],
-        behaviorHints: {
-          bingeGroup: `sukebei-${cleanQuery.toLowerCase().replace(/\s+/g, '-')}`
-        }
-      };
-
-      if (typeof fileIdx === 'number') {
-        streamObj.fileIdx = fileIdx;
-      }
-
-      return streamObj;
-    })
-  );
-
-  return enriched;
+  return candidates.slice(0, 8).map((item) => ({
+    name: `Sukebei\n👤 ${item.seeders}`,
+    title: `${item.title}${item.size ? `\n💾 ${item.size}` : ''}`,
+    infoHash: item.infoHash,
+    sources: [...SUKEBEI_TRACKERS, `dht:${item.infoHash}`],
+    behaviorHints: {
+      bingeGroup: `sukebei-${cleanQuery.toLowerCase().replace(/\s+/g, '-')}`
+    }
+  }));
 }
 
 // ============================================================================
