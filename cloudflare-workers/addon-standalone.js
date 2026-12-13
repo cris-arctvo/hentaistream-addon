@@ -595,6 +595,20 @@ async function handleStream(path, workerOrigin = '') {
       console.log(`[Stream] ${provider} failed: ${err.message}`);
     }
   }
+
+  // Fallback: if catalog entry omitted htv, still try direct HentaiTV lookup when requested
+  const hasHtvStream = allStreams.some((s) => s.name && s.name.toLowerCase().includes('hentaitv'));
+  if (!hasHtvStream && primaryProvider === 'htv') {
+    try {
+      const htvResponse = await getHentaiTVStreams(id);
+      const htvData = await htvResponse.json();
+      if (Array.isArray(htvData.streams) && htvData.streams.length > 0) {
+        allStreams.push(...htvData.streams);
+      }
+    } catch (err) {
+      console.log(`[Stream] htv fallback failed: ${err.message}`);
+    }
+  }
   
   console.log(`[Stream] Total streams from all providers: ${allStreams.length}`);
   
